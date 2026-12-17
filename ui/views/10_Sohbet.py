@@ -2,6 +2,8 @@
 
 Ders 5.5b: agent iade başlatabilir, ama sadece kullanıcı onay kartında "Onayla"ya basarsa.
 Onay beklerken yeni soru yazılamaz; böylece yarım kalmış bir işlem unutulmaz.
+
+Ders 6.1: her soru ve her onay devamı bir iz (trace) olarak data/traces altına kaydedilir.
 """
 
 from pathlib import Path
@@ -16,6 +18,7 @@ from llm_toolkit.datatypes import ToolCall
 from llm_toolkit.embeddings import OllamaEmbedder
 from llm_toolkit.errors import LLMError
 from llm_toolkit.providers import LLMClient, create_client
+from llm_toolkit.tracing import Tracer
 from llm_toolkit.vector_store import VectorStore
 
 INDEX_DIR = Path("data/index")  # Arama sayfasında oluşturulan indeks
@@ -56,6 +59,8 @@ def show_turn(turn: dict) -> None:
             f"{run.model_calls} çağrı · {len(run.searches)} arama · girdi {input_tokens} token · "
             f"${run.cost_usd:.6f} · hafızada {turn['memory_turns']} önceki tur"
         )
+        if turn.get("trace_ids"):
+            st.caption("İz: " + ", ".join(turn["trace_ids"]))
         if run.searches:
             with st.expander("Aramalar"):
                 for step in run.searches:
@@ -115,9 +120,20 @@ if waiting:
         reject = col_no.button("Reddet")
     if approve or reject:
         try:
-            with st.spinner("Agent devam ediyor..."):
-                client = get_client(provider, model)
-                run = resume_agent(turn["run"], approve, store, embedder, client, actions=actions)
+            with (
+                st.spinner("Agent devam ediyor..."),
+                Tracer("onay devamı", approved=approve, model=model) as tracer,
+            ):
+                run = resume_agent(
+                    turn["run"],
+                    approve,
+                    store,
+                    tracer.wrap_embedder(embedder),
+                    tracer.wrap_client(get_client(provider, model)),
+                    actions=actions,
+                )
+                tracer.set(stop_reason=run.stop_reason)
+            turn.setdefault("trace_ids", []).append(tracer.trace.trace_id)
         except LLMError as exc:
             st.error(f"{type(exc).__name__}: {exc}")
             st.stop()
@@ -132,21 +148,28 @@ question = st.chat_input(
 if question:
     history = build_history([turn["run"] for turn in chat], max_turns)
     try:
-        with st.spinner("Agent çalışıyor..."):
-            client = get_client(provider, model)
+        with (
+            st.spinner("Agent çalışıyor..."),
+            Tracer(
+                "soru", question=question, model=model, memory_turns=len(history) // 2
+            ) as tracer,
+        ):
             run = run_agent(
                 question,
                 store,
-                embedder,
-                client,
+                tracer.wrap_embedder(embedder),
+                tracer.wrap_client(get_client(provider, model)),
                 limits=Limits(),
                 history=history,
                 actions=actions,
             )
+            tracer.set(stop_reason=run.stop_reason, searches=len(run.searches))
     except LLMError as exc:
         st.error(f"{type(exc).__name__}: {exc}")
         st.stop()
-    chat.append({"run": run, "memory_turns": len(history) // 2})
+    chat.append(
+        {"run": run, "memory_turns": len(history) // 2, "trace_ids": [tracer.trace.trace_id]}
+    )
     st.rerun()  # Yeni turu yukarıdaki listede göstermek için sayfayı baştan çiz
 
 if chat:
